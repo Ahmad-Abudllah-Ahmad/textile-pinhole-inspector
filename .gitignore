@@ -1,0 +1,28 @@
+# Exclude raw datasets, training artifacts, virtualenvs, and caches
+imgs /
+work/
+dataset/
+weights/
+annotations/
+.venv/
+.yolo_cfg/
+train.log
+*.DNG
+*.dng
+*.HEIC
+*.heic
+__pycache__/
+*.pyc
+.DS_Store
+
+# Only track best.pt inside runs/
+runs/*
+!runs/pinhole_yolo11s/
+runs/pinhole_yolo11s/*
+!runs/pinhole_yolo11s/weights/
+runs/pinhole_yolo11s/weights/*
+!runs/pinhole_yolo11s/weights/best.pt
+
+# Only track the inference app inside scripts/
+scripts/*
+!scripts/06_inference_app.py

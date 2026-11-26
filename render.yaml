@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: textile-pinhole-inspector
+    runtime: docker
+    region: singapore
+    plan: standard
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "10000"
+      - key: YOLO_CONFIG_DIR
+        value: /tmp/ultralytics
