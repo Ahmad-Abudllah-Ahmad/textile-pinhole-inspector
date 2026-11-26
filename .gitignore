@@ -26,3 +26,5 @@ runs/pinhole_yolo11s/weights/*
 # Only track the inference app inside scripts/
 scripts/*
 !scripts/06_inference_app.py
+config.bat
+node_modules

@@ -404,6 +404,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     flex-shrink: 0;
   }
   .pane-body {
+    position: relative;
     flex: 1;
     display: flex;
     align-items: center;
@@ -506,6 +507,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-weight: 600;
   }
   .muted-note { color: var(--muted); font-size: 12px; text-align: center; padding: 10px 0; }
+
+  .loader-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(11, 15, 20, 0.72);
+    backdrop-filter: blur(2px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 20;
+  }
+  .loader-overlay.show { display: flex; }
+  .spinner {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    border: 3.5px solid rgba(56, 189, 248, 0.2);
+    border-top-color: var(--accent);
+    animation: spin 0.75s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -525,6 +547,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
 <main>
   <section class="stage" id="dropStage">
+    <div id="pageLoader" class="loader-overlay show"><div class="spinner"></div></div>
     <div id="emptyWrap" class="empty-wrap">
       <div id="emptyState" class="empty-state">
         <h2>Upload Fabric Image for Pinhole Inspection</h2>
@@ -549,6 +572,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span id="predMeta" style="font-weight:500; text-transform:none;">—</span>
         </div>
         <div class="pane-body">
+          <div id="predLoader" class="loader-overlay"><div class="spinner"></div></div>
           <canvas id="predCanvas"></canvas>
         </div>
       </div>
@@ -726,6 +750,7 @@ function selectItem(id) {
 async function runPredictForItem(item) {
   el('predMeta').textContent = 'Running inference…';
   el('repredictBtn').disabled = true;
+  el('predLoader').classList.add('show');
   try {
     const prRes = await fetch('/api/predict', {
       method: 'POST',
@@ -739,6 +764,7 @@ async function runPredictForItem(item) {
   } catch (err) {
     el('predMeta').textContent = 'Error: ' + err.message;
   } finally {
+    el('predLoader').classList.remove('show');
     el('repredictBtn').disabled = false;
   }
 }
@@ -746,6 +772,7 @@ async function runPredictForItem(item) {
 async function handleFiles(fileList) {
   const files = Array.from(fileList || []);
   for (const file of files) {
+    el('pageLoader').classList.add('show');
     try {
       const upRes = await fetch('/api/upload', {
         method: 'POST',
@@ -756,15 +783,18 @@ async function handleFiles(fileList) {
       const meta = await upRes.json();
       const item = { ...meta, url: `/api/image/${meta.image_id}`, pred: null };
       uploadedItems.unshift(item);
+      el('pageLoader').classList.remove('show');
       showItem(item);
       await runPredictForItem(item);
     } catch (err) {
+      el('pageLoader').classList.remove('show');
       el('predMeta').textContent = 'Upload error: ' + err.message;
     }
   }
 }
 
 async function loadExistingUploads() {
+  el('pageLoader').classList.add('show');
   try {
     const res = await fetch('/api/uploads');
     if (!res.ok) return;
@@ -774,7 +804,10 @@ async function loadExistingUploads() {
       uploadedItems.push({ ...u, url: `/api/image/${u.image_id}` });
     }
     showItem(uploadedItems[0]);
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    el('pageLoader').classList.remove('show');
+  }
 }
 
 el('repredictBtn').onclick = () => {
