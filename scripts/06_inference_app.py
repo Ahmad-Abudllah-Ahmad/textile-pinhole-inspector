@@ -206,7 +206,7 @@ def predict(req: PredictReq):
 
     if len(tiles) == 1 and tiles[0] == (0, 0, w, h):
         res = MODEL.predict(
-            bgr, imgsz=IMGSZ, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD, device=DEVICE, verbose=False
+            bgr, imgsz=IMGSZ, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD, agnostic_nms=True, device=DEVICE, verbose=False
         )[0]
         if res.boxes is not None and len(res.boxes) > 0:
             xyxy = res.boxes.xyxy.cpu().numpy()
@@ -223,7 +223,7 @@ def predict(req: PredictReq):
             chunk = crops[i : i + batch_size]
             chunk_tiles = tiles[i : i + batch_size]
             results = MODEL.predict(
-                chunk, imgsz=IMGSZ, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD, device=DEVICE, verbose=False
+                chunk, imgsz=IMGSZ, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD, agnostic_nms=True, device=DEVICE, verbose=False
             )
             for res, (tx1, ty1, _, _) in zip(results, chunk_tiles):
                 if res.boxes is not None and len(res.boxes) > 0:
@@ -240,16 +240,38 @@ def predict(req: PredictReq):
         boxes_np = np.asarray(all_boxes, dtype=np.float32)
         scores_np = np.asarray(all_scores, dtype=np.float32)
         classes_np = np.asarray(all_classes, dtype=np.int32)
-        keep: list[int] = []
-        for cls_id in np.unique(classes_np):
-            cls_idx = np.where(classes_np == cls_id)[0]
-            cls_keep = nms_boxes(boxes_np[cls_idx], scores_np[cls_idx], IOU_THRESHOLD)
-            keep.extend(int(cls_idx[k]) for k in cls_keep)
+
+        # Class-agnostic NMS across tiles so overlapping pinhole/stain picks the strongest class
+        keep = nms_boxes(boxes_np, scores_np, IOU_THRESHOLD)
+
+        # Suppress pinhole false-positives largely contained inside a detected stain box
+        def _lbl(cid: int) -> str:
+            return str(MODEL.names.get(cid, cid)) if isinstance(MODEL.names, dict) else str(MODEL.names[cid])
+
+        stain_idxs = [k for k in keep if _lbl(int(classes_np[k])) == "stain"]
+        if stain_idxs:
+            filtered_keep: list[int] = []
+            for k in keep:
+                if _lbl(int(classes_np[k])) == "pinhole":
+                    px1, py1, px2, py2 = boxes_np[k]
+                    p_area = max(1.0, (px2 - px1) * (py2 - py1))
+                    inside_stain = False
+                    for sk in stain_idxs:
+                        sx1, sy1, sx2, sy2 = boxes_np[sk]
+                        inter = max(0.0, min(px2, sx2) - max(px1, sx1)) * max(0.0, min(py2, sy2) - max(py1, sy1))
+                        if (inter / p_area) >= 0.50 and float(scores_np[sk]) >= float(scores_np[k]):
+                            inside_stain = True
+                            break
+                    if inside_stain:
+                        continue
+                filtered_keep.append(k)
+            keep = filtered_keep
+
         keep.sort(key=lambda k: float(scores_np[k]), reverse=True)
         for idx, k in enumerate(keep, start=1):
             x1, y1, x2, y2 = boxes_np[k].tolist()
             cls_id = int(classes_np[k])
-            label = str(MODEL.names.get(cls_id, cls_id)) if isinstance(MODEL.names, dict) else str(MODEL.names[cls_id])
+            label = _lbl(cls_id)
             detections.append(
                 {
                     "id": idx,
