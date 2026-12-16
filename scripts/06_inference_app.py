@@ -2,7 +2,7 @@
 
 Hardcoded inference profile (tuned for textile pinhole inspection):
   - Slicing Enabled: True
-  - Slice Size:      2048 px
+  - Slice Size:      1536 px
   - Slice Overlap:   50% (0.50)
   - Image Size:      1248 px
   - Confidence:      0.08
@@ -41,7 +41,7 @@ MAX_CACHE = 30
 
 # Hardcoded inference settings
 SLICE_ENABLED = True
-SLICE_SIZE = 2048
+SLICE_SIZE = 1536
 SLICE_OVERLAP = 0.50
 IMGSZ = 1248
 CONF_THRESHOLD = 0.08
@@ -121,6 +121,8 @@ def nms_boxes(boxes: np.ndarray, scores: np.ndarray, iou_thr: float) -> list[int
 
 class PredictReq(BaseModel):
     image_id: str
+    slice_size: int = SLICE_SIZE
+    slice_overlap: float = SLICE_OVERLAP
 
 
 @app.get("/api/health")
@@ -193,11 +195,14 @@ def predict(req: PredictReq):
     if bgr is None:
         raise HTTPException(500, "Failed to decode cached image")
     h, w = bgr.shape[:2]
-    tiles = build_tiles(w, h, SLICE_SIZE, SLICE_OVERLAP)
+    slice_size = max(256, min(4096, int(req.slice_size)))
+    slice_overlap = max(0.0, min(0.85, float(req.slice_overlap)))
+    tiles = build_tiles(w, h, slice_size, slice_overlap)
 
     t0 = time.perf_counter()
     all_boxes: list[list[float]] = []
     all_scores: list[float] = []
+    all_classes: list[int] = []
 
     if len(tiles) == 1 and tiles[0] == (0, 0, w, h):
         res = MODEL.predict(
@@ -206,9 +211,11 @@ def predict(req: PredictReq):
         if res.boxes is not None and len(res.boxes) > 0:
             xyxy = res.boxes.xyxy.cpu().numpy()
             confs = res.boxes.conf.cpu().numpy()
-            for b, c in zip(xyxy, confs):
+            clss = res.boxes.cls.cpu().numpy()
+            for b, c, cl in zip(xyxy, confs, clss):
                 all_boxes.append([float(b[0]), float(b[1]), float(b[2]), float(b[3])])
                 all_scores.append(float(c))
+                all_classes.append(int(cl))
     else:
         crops = [bgr[y1:y2, x1:x2] for (x1, y1, x2, y2) in tiles]
         batch_size = 8
@@ -222,21 +229,31 @@ def predict(req: PredictReq):
                 if res.boxes is not None and len(res.boxes) > 0:
                     xyxy = res.boxes.xyxy.cpu().numpy()
                     confs = res.boxes.conf.cpu().numpy()
-                    for b, c in zip(xyxy, confs):
+                    clss = res.boxes.cls.cpu().numpy()
+                    for b, c, cl in zip(xyxy, confs, clss):
                         all_boxes.append([float(b[0] + tx1), float(b[1] + ty1), float(b[2] + tx1), float(b[3] + ty1)])
                         all_scores.append(float(c))
+                        all_classes.append(int(cl))
 
     detections = []
     if all_boxes:
         boxes_np = np.asarray(all_boxes, dtype=np.float32)
         scores_np = np.asarray(all_scores, dtype=np.float32)
-        keep = nms_boxes(boxes_np, scores_np, IOU_THRESHOLD)
+        classes_np = np.asarray(all_classes, dtype=np.int32)
+        keep: list[int] = []
+        for cls_id in np.unique(classes_np):
+            cls_idx = np.where(classes_np == cls_id)[0]
+            cls_keep = nms_boxes(boxes_np[cls_idx], scores_np[cls_idx], IOU_THRESHOLD)
+            keep.extend(int(cls_idx[k]) for k in cls_keep)
+        keep.sort(key=lambda k: float(scores_np[k]), reverse=True)
         for idx, k in enumerate(keep, start=1):
             x1, y1, x2, y2 = boxes_np[k].tolist()
+            cls_id = int(classes_np[k])
+            label = str(MODEL.names.get(cls_id, cls_id)) if isinstance(MODEL.names, dict) else str(MODEL.names[cls_id])
             detections.append(
                 {
                     "id": idx,
-                    "label": "pinhole",
+                    "label": label,
                     "conf": round(float(scores_np[k]), 4),
                     "x1": round(x1, 1),
                     "y1": round(y1, 1),
@@ -506,6 +523,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-radius: 4px;
     font-weight: 600;
   }
+  .conf-chip.stain {
+    background: rgba(245,158,11,.18);
+    color: #fbbf24;
+  }
+  .conf-control {
+    background: #0e141c;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 11px;
+    margin-bottom: 12px;
+  }
+  .conf-control-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .conf-control-head strong {
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+  .conf-control input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+    margin: 0;
+  }
   .muted-note { color: var(--muted); font-size: 12px; text-align: center; padding: 10px 0; }
 
   .loader-overlay {
@@ -593,7 +639,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <div class="card-title"><span>Inspection Summary</span></div>
       <div class="stats-grid" style="margin-bottom:12px;">
-        <div class="stat"><div class="num" id="statCount">—</div><div class="lbl">Pinholes Detected</div></div>
+        <div class="stat"><div class="num" id="statCount">—</div><div class="lbl">Defects Detected</div></div>
         <div class="stat"><div class="num" id="statLatency">—</div><div class="lbl">Inference Time</div></div>
       </div>
       <div id="detTableWrap">
@@ -612,6 +658,16 @@ const origImg = el('origImg');
 // Session-only list of user-uploaded images
 const uploadedItems = [];
 let activeId = null;
+const confThreshold = 0.08;
+const sliceSize = 1536;
+const sliceOverlap = 0.50;
+
+function getFilteredDetections(pred) {
+  if (!pred || !pred.detections) return [];
+  return pred.detections
+    .filter(d => d.conf >= confThreshold)
+    .map((d, idx) => ({ ...d, id: idx + 1 }));
+}
 
 function setStatus(text, busy = false) {
   const p = el('statusPill');
@@ -645,23 +701,27 @@ function drawPrediction(imgEl, pred) {
   const fontSize = Math.max(18, Math.round(Math.max(w, h) / 55));
   ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, sans-serif`;
 
-  for (const d of pred.detections) {
+  const dets = getFilteredDetections(pred);
+  for (const d of dets) {
     const bw = d.x2 - d.x1;
     const bh = d.y2 - d.y1;
-    ctx.strokeStyle = '#f43f5e';
+    const isStain = d.label === 'stain';
+    const strokeCol = isStain ? '#f59e0b' : '#f43f5e';
+    const fillCol = isStain ? 'rgba(245, 158, 11, 0.16)' : 'rgba(244, 63, 94, 0.14)';
+    ctx.strokeStyle = strokeCol;
     ctx.lineWidth = lw;
     ctx.strokeRect(d.x1, d.y1, bw, bh);
-    ctx.fillStyle = 'rgba(244, 63, 94, 0.14)';
+    ctx.fillStyle = fillCol;
     ctx.fillRect(d.x1, d.y1, bw, bh);
 
-    const tag = `#${d.id} pinhole ${(d.conf * 100).toFixed(1)}%`;
+    const tag = `#${d.id} ${d.label} ${(d.conf * 100).toFixed(1)}%`;
     const tm = ctx.measureText(tag);
     const padX = 8, padY = 5;
     const boxH = fontSize + padY * 2;
     const boxY = Math.max(0, d.y1 - boxH - 2);
-    ctx.fillStyle = '#f43f5e';
+    ctx.fillStyle = strokeCol;
     ctx.fillRect(d.x1, boxY, tm.width + padX * 2, boxH);
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = isStain ? '#0b0f14' : '#ffffff';
     ctx.fillText(tag, d.x1 + padX, boxY + fontSize + padY - 3);
   }
 }
@@ -669,23 +729,35 @@ function drawPrediction(imgEl, pred) {
 function renderTable(dets) {
   const wrap = el('detTableWrap');
   if (!dets || dets.length === 0) {
-    wrap.innerHTML = '<div class="muted-note">No pinholes detected.</div>';
+    wrap.innerHTML = '<div class="muted-note">No defects detected.</div>';
     return;
   }
-  const rows = dets.map(d => `
+  const rows = dets.map(d => {
+    const chipCls = d.label === 'stain' ? 'conf-chip stain' : 'conf-chip';
+    return `
     <tr>
       <td>#${d.id}</td>
-      <td><span class="conf-chip">${(d.conf * 100).toFixed(1)}%</span></td>
-      <td>${Math.round(d.w)}×${Math.round(d.h)} px</td>
-      <td>(${Math.round((d.x1 + d.x2) / 2)}, ${Math.round((d.y1 + d.y2) / 2)})</td>
+      <td><span class="${chipCls}">${d.label}</span></td>
+      <td>${(d.conf * 100).toFixed(1)}%</td>
+      <td>${Math.round(d.w)}×${Math.round(d.h)}</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
   wrap.innerHTML = `
     <table>
-      <thead><tr><th>ID</th><th>Conf</th><th>Box Size</th><th>Center</th></tr></thead>
+      <thead><tr><th>ID</th><th>Type</th><th>Conf</th><th>Box px</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>
   `;
+}
+
+function summarizeCounts(dets) {
+  if (!dets || dets.length === 0) return '0 defects';
+  const counts = {};
+  for (const d of dets) counts[d.label] = (counts[d.label] || 0) + 1;
+  return Object.entries(counts)
+    .map(([lbl, c]) => `${c} ${lbl}${c === 1 ? '' : 's'}`)
+    .join(', ');
 }
 
 function renderUploadList() {
@@ -696,9 +768,9 @@ function renderUploadList() {
     return;
   }
   list.innerHTML = uploadedItems.map(item => {
-    const count = item.pred ? item.pred.detections.length : '…';
+    const count = item.pred ? getFilteredDetections(item.pred).length : '…';
     const cls = item.pred ? (count > 0 ? 'upload-badge' : 'upload-badge clean') : 'upload-badge clean';
-    const label = item.pred ? (count === 1 ? '1 hole' : `${count} holes`) : 'running';
+    const label = item.pred ? (count === 1 ? '1 defect' : `${count} defects`) : 'running';
     return `
       <div class="upload-item ${item.image_id === activeId ? 'active' : ''}" data-id="${item.image_id}">
         <span class="upload-name" title="${item.name}">${item.name}</span>
@@ -709,6 +781,20 @@ function renderUploadList() {
   list.querySelectorAll('.upload-item').forEach(node => {
     node.onclick = () => selectItem(node.dataset.id);
   });
+}
+
+function updateActiveSummary(item) {
+  if (!item || !item.pred) return;
+  const dets = getFilteredDetections(item.pred);
+  const n = dets.length;
+  el('statCount').textContent = n;
+  el('statLatency').textContent = `${Math.round(item.pred.latency_ms)} ms`;
+  el('predMeta').textContent = `${summarizeCounts(dets)} · ${Math.round(item.pred.latency_ms)} ms`;
+  const vp = el('verdictPill');
+  vp.style.display = 'inline-block';
+  vp.className = 'pill ' + (n > 0 ? 'defect' : 'pass');
+  vp.textContent = n > 0 ? `DEFECT FOUND (${n})` : 'PASS · NO DEFECT';
+  renderTable(dets);
 }
 
 function showItem(item) {
@@ -726,15 +812,7 @@ function showItem(item) {
   origImg.src = item.url;
 
   if (item.pred) {
-    const n = item.pred.detections.length;
-    el('statCount').textContent = n;
-    el('statLatency').textContent = `${Math.round(item.pred.latency_ms)} ms`;
-    el('predMeta').textContent = `${n} pinhole${n === 1 ? '' : 's'} · ${Math.round(item.pred.latency_ms)} ms`;
-    const vp = el('verdictPill');
-    vp.style.display = 'inline-block';
-    vp.className = 'pill ' + (n > 0 ? 'defect' : 'pass');
-    vp.textContent = n > 0 ? `DEFECT FOUND (${n})` : 'PASS · NO DEFECT';
-    renderTable(item.pred.detections);
+    updateActiveSummary(item);
   } else {
     el('statCount').textContent = '…';
     el('statLatency').textContent = '…';
@@ -755,7 +833,11 @@ async function runPredictForItem(item) {
     const prRes = await fetch('/api/predict', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ image_id: item.image_id }),
+      body: JSON.stringify({
+        image_id: item.image_id,
+        slice_size: sliceSize,
+        slice_overlap: sliceOverlap,
+      }),
     });
     if (!prRes.ok) throw new Error(await prRes.text());
     item.pred = await prRes.json();
