@@ -2,7 +2,7 @@
 
 Hardcoded inference profile (tuned for textile pinhole inspection):
   - Slicing Enabled: True
-  - Slice Size:      1536 px
+  - Slice Size:      2048 px
   - Slice Overlap:   50% (0.50)
   - Image Size:      1248 px
   - Confidence:      0.08
@@ -41,7 +41,7 @@ MAX_CACHE = 30
 
 # Hardcoded inference settings
 SLICE_ENABLED = True
-SLICE_SIZE = 1536
+SLICE_SIZE = 2048
 SLICE_OVERLAP = 0.50
 IMGSZ = 1248
 CONF_THRESHOLD = 0.08
@@ -664,6 +664,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="stat"><div class="num" id="statCount">—</div><div class="lbl">Defects Detected</div></div>
         <div class="stat"><div class="num" id="statLatency">—</div><div class="lbl">Inference Time</div></div>
       </div>
+      <div class="conf-control">
+        <div class="conf-control-head">
+          <span>Confidence Threshold</span>
+          <strong id="confVal">8%</strong>
+        </div>
+        <input id="confSlider" type="range" min="0.08" max="0.95" step="0.01" value="0.08" />
+      </div>
+      <div class="conf-control">
+        <div class="conf-control-head">
+          <span>Slicing Window</span>
+          <strong id="sliceSizeVal">2048 px</strong>
+        </div>
+        <input id="sliceSizeSlider" type="range" min="512" max="2048" step="128" value="2048" />
+      </div>
+      <div class="conf-control">
+        <div class="conf-control-head">
+          <span>SAHI Overlap</span>
+          <strong id="sahiOverlapVal">50%</strong>
+        </div>
+        <input id="sahiOverlapSlider" type="range" min="0" max="0.75" step="0.05" value="0.50" />
+      </div>
       <div id="detTableWrap">
         <div class="muted-note">Upload a fabric image to view detections.</div>
       </div>
@@ -680,9 +701,9 @@ const origImg = el('origImg');
 // Session-only list of user-uploaded images
 const uploadedItems = [];
 let activeId = null;
-const confThreshold = 0.08;
-const sliceSize = 1536;
-const sliceOverlap = 0.50;
+let confThreshold = 0.08;
+let sliceSize = 2048;
+let sliceOverlap = 0.50;
 
 function getFilteredDetections(pred) {
   if (!pred || !pred.detections) return [];
@@ -841,6 +862,35 @@ function showItem(item) {
     el('predMeta').textContent = 'Running inference…';
   }
 }
+
+el('confSlider').addEventListener('input', e => {
+  confThreshold = parseFloat(e.target.value);
+  el('confVal').textContent = `${Math.round(confThreshold * 100)}%`;
+  renderUploadList();
+  const item = uploadedItems.find(x => x.image_id === activeId);
+  if (item && item.pred) {
+    if (origImg.complete && origImg.naturalWidth > 0) drawPrediction(origImg, item.pred);
+    updateActiveSummary(item);
+  }
+});
+
+el('sliceSizeSlider').addEventListener('input', e => {
+  sliceSize = parseInt(e.target.value, 10);
+  el('sliceSizeVal').textContent = `${sliceSize} px`;
+});
+el('sliceSizeSlider').addEventListener('change', () => {
+  const item = uploadedItems.find(x => x.image_id === activeId);
+  if (item) runPredictForItem(item);
+});
+
+el('sahiOverlapSlider').addEventListener('input', e => {
+  sliceOverlap = parseFloat(e.target.value);
+  el('sahiOverlapVal').textContent = `${Math.round(sliceOverlap * 100)}%`;
+});
+el('sahiOverlapSlider').addEventListener('change', () => {
+  const item = uploadedItems.find(x => x.image_id === activeId);
+  if (item) runPredictForItem(item);
+});
 
 function selectItem(id) {
   const item = uploadedItems.find(x => x.image_id === id);
